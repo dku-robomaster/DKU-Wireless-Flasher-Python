@@ -1,0 +1,22 @@
+{
+  "axes": {
+    "lx": 0,
+    "ly": 1,
+    "rx": 3,
+    "ry": 4,
+    "lt": null,
+    "rt": null
+  },
+  "buttons": {
+    "a": 0,
+    "b": 1,
+    "y": 4,
+    "lb": 6,
+    "rb": 7,
+    "back": 10,
+    "start": 11,
+    "guide": 10,
+    "lt_btn": 8,
+    "rt_btn": 9
+  }
+}
