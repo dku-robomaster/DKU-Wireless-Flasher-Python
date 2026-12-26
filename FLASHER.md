@@ -7,7 +7,16 @@ python -m pip install -r requirements-flasher.txt
 python flasher.py
 ```
 
-启动脚本从自身目录找 `flasher.py` 和 `dr16_bridge.py`，不依赖当前工作目录。烧录器需要带 PySide6、pyelftools 的 Python；`DR16_BRIDGE_PYTHON` 可指定带 pygame、pyserial 的解释器，未指定时会自动探测。
+启动脚本从自身目录找 `flasher.py` 和 `dr16_bridge.py`，不依赖当前工作目录。烧录器需要带 PySide6、pyelftools、pyserial 的 Python；`DKU_BRIDGE_PYTHON` 可指定带 pygame、pyserial 的解释器，未指定时会自动探测。默认优先探测 `COM6`；其他端口可用环境变量 `DKU_CONTROL_PORT` 或 `--port COMx` 指定。
+
+启动时先自动识别串口当前运行的是哪一层：
+
+- 收到 Application 的数值遥测：不打开烧录窗口，直接用同一串口启动 `dr16_bridge` 进入控制。
+- 没有遥测且 Bootloader 正确回复 HelloAck：打开烧录窗口并自动连接 Bootloader。
+- 串口能打开但没有收到正确的 Bootloader 身份：按 Application 处理，进入控制；桥接启动失败时才回退到烧录窗口。
+- 串口打不开或可用端口不唯一：保留烧录窗口供手动选择。
+
+控制程序退出后，融合烧录器进程已经退出，不会重新弹出 Bootloader 页面。
 
 ## 使用
 
@@ -16,7 +25,7 @@ python flasher.py
 3. 点击 **Open Bootloader**。这一步打开串口并发送 Hello，不会远程复位。只有 Bootloader 回复正确身份才允许操作。
 4. 点击 **Choose ELF** 选择 Application 的 ELF 文件，核对地址和文件名。点击 **Start OTA** 会擦写应用区。等待校验成功，期间不要断电。
 5. 点击 **Enter Application** 启动已烧录的程序。收到 SkipAck 后烧录器释放串口，自动用同一串口启动 `dr16_bridge.py`，烧录窗口隐藏。
-6. 手柄 BACK（+）发 Home 脉冲触发 C 板复位；手柄 START（−）触发全失能并回到 Bootloader。要再次烧录，关闭桥接窗口后烧录窗口会自动恢复，再按第 2、3 步操作。
+6. 手柄 BACK（+）发 Home 脉冲触发 C 板复位；手柄 START（−）触发全失能并回到 Bootloader。要再次烧录，关闭桥接窗口后重新双击 `start_wireless_flasher.bat`；此时 MCU 已在 Bootloader，程序会自动打开烧录界面，再按第 3、4 步操作。
 
 ## 异常处理
 

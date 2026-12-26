@@ -7,9 +7,22 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
+import serial
+from serial.tools import list_ports
+
+from packet.packet import Packet
+from packet.packet_builder import build_packet
+from packet.packet_parser import PacketParser
+from packet.packet_types import (
+    APPLICATION_HELLO, BOOTLOADER_HELLO, PC_HELLO, DebugType, MainType,
+)
 
 BRIDGE_BAUD = 2_000_000
+PREFERRED_PORT = "COM6"
+PASSIVE_LISTEN_S = 0.60
+BOOTLOADER_REPLY_S = 0.60
 
 
 def _supports_bridge(executable: Path) -> bool:
@@ -89,3 +102,96 @@ def launch_bridge(port: str, baud: int = BRIDGE_BAUD) -> subprocess.Popen:
         env=env,
         creationflags=creationflags,
     )
+
+
+def choose_startup_port(preferred: str | None = None) -> str | None:
+    """Choose the Controller data port without asking when the choice is unambiguous."""
+    explicit = preferred or os.environ.get("DKU_CONTROL_PORT")
+    ports = sorted(device.device for device in list_ports.comports())
+    if explicit:
+        return explicit if explicit in ports else None
+    if PREFERRED_PORT in ports:
+        return PREFERRED_PORT
+    if len(ports) == 1:
+        return ports[0]
+    return None
+
+
+def _looks_like_application_telemetry(chunk: bytes) -> bool:
+    """Application sends printable numeric/CSV telemetry; Bootloader waits silently for Hello."""
+    if not chunk:
+        return False
+    try:
+        text = chunk.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    printable = sum(ch.isprintable() or ch in "\r\n\t" for ch in text)
+    return bool(text.strip()) and printable == len(text) and any(ch.isdigit() for ch in text)
+
+
+def _hello_packet() -> bytes:
+    return build_packet(Packet(MainType.DEBUG, DebugType.HELLO, 0, PC_HELLO))
+
+
+def _role_from_packets(packets: list[Packet]) -> str | None:
+    for packet in packets:
+        if (packet.main_type == MainType.DEBUG and
+                packet.subtype == DebugType.HELLO_ACK):
+            if packet.payload == BOOTLOADER_HELLO:
+                return "bootloader"
+            if packet.payload == APPLICATION_HELLO:
+                return "application"
+    return None
+
+
+def probe_port_role(port: str, baud: int = BRIDGE_BAUD,
+                    passive_timeout: float = PASSIVE_LISTEN_S,
+                    reply_timeout: float = BOOTLOADER_REPLY_S) -> str:
+    """Return bootloader/application for an openable port, or unavailable if it cannot open."""
+    try:
+        link = serial.Serial(
+            port=port, baudrate=int(baud), bytesize=serial.EIGHTBITS,
+            parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE,
+            timeout=0.04, write_timeout=0.20)
+    except (serial.SerialException, OSError, ValueError):
+        return "unavailable"
+
+    parser = PacketParser()
+    try:
+        link.reset_input_buffer()
+        deadline = time.monotonic() + max(0.0, passive_timeout)
+        while time.monotonic() < deadline:
+            chunk = link.read(256)
+            if not chunk:
+                continue
+            role = _role_from_packets(parser.feed(chunk))
+            if role:
+                return role
+            if _looks_like_application_telemetry(chunk):
+                return "application"
+
+        # A running Application talks on its own. If silent, ask the Bootloader identity.
+        # A non-Bootloader device is treated as Application so the control UI still starts.
+        try:
+            link.write(_hello_packet())
+            link.flush()
+        except (serial.SerialException, serial.SerialTimeoutException, OSError):
+            return "application"
+        deadline = time.monotonic() + max(0.0, reply_timeout)
+        while time.monotonic() < deadline:
+            chunk = link.read(256)
+            if not chunk:
+                continue
+            role = _role_from_packets(parser.feed(chunk))
+            if role:
+                return role
+            if _looks_like_application_telemetry(chunk):
+                return "application"
+        return "application"
+    except (serial.SerialException, OSError):
+        return "unavailable"
+    finally:
+        try:
+            link.close()
+        except Exception:
+            pass

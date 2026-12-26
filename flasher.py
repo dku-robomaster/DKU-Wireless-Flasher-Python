@@ -7,7 +7,9 @@ from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
-from bridge_handoff import launch_bridge
+from bridge_handoff import (
+    choose_startup_port, launch_bridge, probe_port_role,
+)
 from communication.serial_config import SerialConfig
 from communication.serial_manager import SerialManager
 from managers.ota_manager import OtaManager, OtaState
@@ -31,9 +33,6 @@ class FlasherWindow(QWidget):
         self.parser = PacketParser()
         self._bridge_process = None
         self._bridge_port = None
-        self._bridge_timer = QTimer(self)
-        self._bridge_timer.setInterval(250)
-        self._bridge_timer.timeout.connect(self._poll_bridge)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -192,43 +191,58 @@ class FlasherWindow(QWidget):
         self.page.append_log(f"dr16_bridge started on {port} at 2000000 8N1.")
         self.status.setText(
             f"Application running. dr16_bridge controls {port}. "
-            "Close the bridge window to return to the flasher.")
-        self._bridge_timer.start()
+            "Closing the bridge window ends the control program.")
         self.hide()
-
-    def _poll_bridge(self):
-        if self._bridge_process is None:
-            self._bridge_timer.stop()
-            return
-        code = self._bridge_process.poll()
-        if code is None:
-            return
-        self._bridge_timer.stop()
         self._bridge_process = None
-        port = self._bridge_port
-        self._bridge_port = None
-        self.refresh_ports()
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
-        self.notice(
-            f"dr16_bridge exited (code {code}) on {port}. Port released. "
-            "Use START to return the MCU to the Bootloader, then click Open Bootloader.")
+        # dr16_bridge owns its own console/window. The flasher's job is done: exit it
+        # completely instead of bringing back the Bootloader page when control ends.
+        QTimer.singleShot(0, QApplication.instance().quit)
+
+    def open_detected_bootloader(self, port: str):
+        index = self.port.findData(port)
+        if index >= 0 and not self.serial.connected:
+            self.port.setCurrentIndex(index)
+            self.toggle_port()
 
     def closeEvent(self, event):
         if self.ota.running or self.ota.state == OtaState.ABORTING:
             self.page.append_log("Wait for OTA to finish or abort it before closing.")
             event.ignore()
             return
-        self._bridge_timer.stop()
-        if self._bridge_process is not None and self._bridge_process.poll() is None:
-            self._bridge_process.terminate()
         self.serial.close()
         super().closeEvent(event)
 
 
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
+def _argument_port(argv: list[str]) -> str | None:
+    for index, value in enumerate(argv):
+        if value == "--port" and index + 1 < len(argv):
+            return argv[index + 1]
+        if value.startswith("--port="):
+            return value.split("=", 1)[1]
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    port = choose_startup_port(_argument_port(args))
+    role = probe_port_role(port) if port else "unavailable"
+    if role == "application":
+        try:
+            process = launch_bridge(port)
+        except Exception as exc:
+            print(f"Application detected on {port}, but dr16_bridge failed to launch: {exc}",
+                  file=sys.stderr)
+        else:
+            print(f"Application detected on {port}; dr16_bridge started (pid {process.pid}).")
+            return 0
+
+    app = QApplication([sys.argv[0]])
     window = FlasherWindow()
     window.show()
-    sys.exit(app.exec())
+    if role == "bootloader" and port:
+        QTimer.singleShot(100, lambda: window.open_detected_bootloader(port))
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
