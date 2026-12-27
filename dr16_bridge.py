@@ -58,6 +58,7 @@
     python dr16_bridge.py --calibrate                  # 交互式校准按键映射
 
 --log 的行为:
+    每次运行默认都写 CSV，不再需要手动加 --log；--no-log 可显式关闭。
     默认目录是脚本同级的 logs/，文件名 telemetry_YYYYmmdd_HHMMSS.csv。
     表头 = host_time + 9 路电机转速 + 底盘 IMU 融合 Yaw 角（共 10 路，见 DEFAULT_NAMES），
     每行一个 150 ms 采样。
@@ -286,12 +287,23 @@ class Telemetry:
         """打开 CSV 文件；路径为空就什么都不做。"""
         if not self.log_path:
             return
-        directory = os.path.dirname(os.path.abspath(self.log_path))
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        # newline="" 是 csv 模块的要求；utf-8-sig 带 BOM，Excel 双击不乱码
-        self.log_file = open(self.log_path, "w", newline="", encoding="utf-8-sig")
-        self.log_writer = csv.writer(self.log_file)
+        try:
+            directory = os.path.dirname(os.path.abspath(self.log_path))
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            # newline="" 是 csv 模块的要求；utf-8-sig 带 BOM，Excel 双击不乱码
+            self.log_file = open(self.log_path, "w", newline="", encoding="utf-8-sig")
+            self.log_writer = csv.writer(self.log_file)
+            # 即使本次没收到有效数据，文件也立刻有表头，方便区分空日志和没写文件。
+            self.log_columns = len(DEFAULT_NAMES)
+            self.log_writer.writerow(["host_time"] + list(DEFAULT_NAMES))
+            self.log_file.flush()
+        except Exception as e:
+            print(f"[!] 无法创建遥测日志 {self.log_path}: {e}",
+                  file=sys.stderr, flush=True)
+            self.log_file = None
+            self.log_writer = None
+            self.log_columns = 0
 
     def _open_trace(self) -> None:
         """只记路径，不建文件。
@@ -1627,7 +1639,9 @@ def main() -> None:
     parser.add_argument("--calibrate", action="store_true",
                         help="交互式校准手柄映射，结果存 controller_map.json")
     parser.add_argument("--log", action="store_true",
-                        help="把回传数据存成 CSV（logs/telemetry_时间戳.csv）")
+                        help="兼容旧参数；现在默认总是写 CSV")
+    parser.add_argument("--no-log", action="store_true",
+                        help="显式关闭本次遥测 CSV 记录")
     parser.add_argument("--log-dir", default="logs",
                         help="CSV 输出目录，默认脚本同级的 logs")
     args = parser.parse_args()
@@ -1655,9 +1669,11 @@ def main() -> None:
         base = os.path.join(os.path.dirname(os.path.abspath(__file__)), base)
 
     log_path = None
-    if args.log:
+    if not args.monitor_only and not args.no_log:
         log_path = os.path.join(base, "telemetry_%s.csv" % stamp)
-        print("[记录] 数据将写入 %s" % log_path)
+        print("[记录] 本次遥测 CSV 将写入 %s" % log_path)
+    elif args.no_log:
+        print("[记录] 已按 --no-log 关闭遥测 CSV")
 
     # #TRACE 环形缓冲无条件落盘：它是 yaw 振荡的波形证据，
     # 不该取决于有没有加 --log。
