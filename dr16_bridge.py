@@ -73,12 +73,12 @@
     X            未使用；云台反向补偿已改为固件默认常开
     Y            未使用
     B            pitch 回水平 + 底盘转去对准枪口（按下沿）
-    START        按下后全失能并跳回 Bootloader（无线烧录重新生效）
+    START（加号）按下后全失能并跳回 Bootloader；收到 #BOOTLOADER 后本程序自动退出
     RB           摩擦轮开关 toggle（短按开、再短按关）
     LB           小陀螺逆时针
     LT           小陀螺顺时针（行程 >=0.55）
     RT           扳机（行程 >40% 算按下；按下沿单发，按住 >=300 ms 连发）
-    BACK         整机软复位（3 帧脉冲，按住也只触发一次）
+    BACK（减号） 全电机清零后重启 Application（3 帧 Home 脉冲，不进入 Bootloader）
 """
 
 import argparse
@@ -127,6 +127,7 @@ CALIBRATION_SAMPLES = 35
 CALIBRATION_INTERVAL = 0.015
 SEND_PERIOD = 0.014        # 14 ms = 71 Hz，与 DR16 接收机帧率对齐
 CW_TRIGGER_LEVEL = 0.55    # LT 行程超过它才算"按下顺时针小陀螺"
+TELEMETRY_STOP_TIMEOUT_S = 1.5  # 收到过遥测后，连续静默超过此值认为应用已退出/进烧录
 
 # 画图窗口
 #
@@ -242,6 +243,8 @@ class Telemetry:
         self.series = []          # list[list[float]]
         self.names = []
         self.last_raw = ""
+        self.bootloader_requested = False   # 固件在跳转前发送的 #BOOTLOADER 通知
+        self.application_restarting = False # 固件软件复位前的 #RESET 通知
         self.rx_bytes = 0
         self.rx_lines = 0
         self.bad_lines = 0
@@ -406,6 +409,14 @@ class Telemetry:
         # 原始 text 仍用于解析，显示副本把不可打印字符转成可见的 \xNN。
         self.last_raw = "".join(
             ch if ch.isprintable() else "\\x%02x" % ord(ch) for ch in text)
+
+        # 0 控制通知：不是遥测数值，不进入曲线、日志或坏行计数。
+        if text == "#BOOTLOADER":
+            self.bootloader_requested = True
+            return
+        if text == "#RESET":
+            self.application_restarting = True
+            return
 
         # ⓪ #TRACE 环形缓冲：不是遥测，单独落盘后直接返回，
         #    绝不能走到下面的浮点解析去把画图通道冲掉。
@@ -1041,13 +1052,13 @@ class DR16Bridge:
                  | ((ch3 & 0x7FF) << 33)
                  | ((switch_packed & 0xF) << 44))
 
-        # home：Xbox BACK 按下后【连发 3 帧 1】（约 42 ms），然后回 0。
+        # home：BACK（减号复位键）按下后【连发 3 帧 1】（约 42 ms），然后回 0。
         #
         # 为什么不是只发一帧：71 Hz 下一帧只有 14 ms，这一帧只要丢一次
         # （串口抖动、C 板没拼出完整帧），整个按键就完全失效 —— 而 home 是
         # 电机疯转时唯一的救命键，不能有丢帧风险。
         #
-        # 为什么不是按住就一直发：固件那边是 if (Get_Home() == 1) 就软复位。
+        # 为什么不是按住就一直发：固件那边看到 Home==1 就进入应用内重启流程。
         # 一直发的话，MCU 重启后又立刻收到 1，会陷入无限重启，连断电的窗口都没有。
         # 3 帧 = 42 ms，既覆盖得住在丢一帧的情况，又短于 MCU 复位后的启动时间
         # （SystemInit + HAL_Init + 外设初始化通常 50~100 ms），所以重启后收不到 1。
@@ -1155,6 +1166,8 @@ class DR16Bridge:
             next_print = next_tick
             last_loop = next_tick
             last_stats = next_tick
+            last_rx_lines = self.tel.rx_lines
+            last_rx_at = time.monotonic()
             while True:
                 now = time.perf_counter()
                 dt_ms = (now - last_loop) * 1000.0
@@ -1174,6 +1187,19 @@ class DR16Bridge:
                     break
 
                 self._poll_telemetry()
+                if self.tel.rx_lines != last_rx_lines:
+                    last_rx_lines = self.tel.rx_lines
+                    last_rx_at = time.monotonic()
+
+                if self.tel.bootloader_requested:
+                    print("[*] 收到 #BOOTLOADER：应用已切回 Bootloader，自动退出上位机。")
+                    break
+
+                # 兼容尚未发送通知的旧固件：短暂复位通常 <0.5 s；持续静默说明已进
+                # Bootloader 或应用已停，控制程序退出并释放串口，不留下空画图窗口。
+                if (last_rx_lines > 0) and (time.monotonic() - last_rx_at >= TELEMETRY_STOP_TIMEOUT_S):
+                    print("[*] Application 遥测已停止，设备不在控制程序内，自动退出上位机。")
+                    break
 
                 # 输入自检（顺带检测手柄掉线）。
                 self._input_selftest(now)

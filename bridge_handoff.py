@@ -23,6 +23,7 @@ BRIDGE_BAUD = 2_000_000
 PREFERRED_PORT = "COM6"
 PASSIVE_LISTEN_S = 0.60
 BOOTLOADER_REPLY_S = 0.60
+HANDOFF_SETTLE_S = 0.12
 
 
 def _supports_bridge(executable: Path) -> bool:
@@ -92,6 +93,8 @@ def build_bridge_command(port: str, baud: int = BRIDGE_BAUD) -> tuple[list[str],
 def launch_bridge(port: str, baud: int = BRIDGE_BAUD) -> subprocess.Popen:
     """Start the bridge in its own console; cwd is the fused program folder."""
     command, folder = build_bridge_command(port, baud)
+    # Let the adapter release the probe's handle and DTR/RTS lines before reopening.
+    time.sleep(HANDOFF_SETTLE_S)
     env = os.environ.copy()
     env.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
     env.setdefault("PYTHONUNBUFFERED", "1")
@@ -158,6 +161,10 @@ def probe_port_role(port: str, baud: int = BRIDGE_BAUD,
 
     parser = PacketParser()
     try:
+        # 与 dr16_bridge 一样立即释放 DTR/RTS。探测时若不关，某些 USB-UART
+        # 会拉复位或让双模式桥停在错误方向；表现为重开控制后只有遥测、不能动。
+        link.dtr = False
+        link.rts = False
         link.reset_input_buffer()
         deadline = time.monotonic() + max(0.0, passive_timeout)
         while time.monotonic() < deadline:

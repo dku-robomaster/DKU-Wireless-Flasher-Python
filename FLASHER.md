@@ -16,7 +16,7 @@ python flasher.py
 - 串口能打开但没有收到正确的 Bootloader 身份：按 Application 处理，进入控制；桥接启动失败时才回退到烧录窗口。
 - 串口打不开或可用端口不唯一：保留烧录窗口供手动选择。
 
-控制程序退出后，融合烧录器进程已经退出，不会重新弹出 Bootloader 页面。
+控制程序退出后，融合烧录器进程已经退出，不会重新弹出 Bootloader 页面。MCU 跳回 Bootloader 时会先发 `#BOOTLOADER`，桥接收到后立即关闭曲线窗口并退出；旧固件没有通知时，若收到过遥测后连续 `1.5 s` 无数据，也会自动退出释放串口。
 
 ## 使用
 
@@ -25,7 +25,7 @@ python flasher.py
 3. 点击 **Open Bootloader**。这一步打开串口并发送 Hello，不会远程复位。只有 Bootloader 回复正确身份才允许操作。
 4. 点击 **Choose ELF** 选择 Application 的 ELF 文件，核对地址和文件名。点击 **Start OTA** 会擦写应用区。等待校验成功，期间不要断电。
 5. 点击 **Enter Application** 启动已烧录的程序。收到 SkipAck 后烧录器释放串口，自动用同一串口启动 `dr16_bridge.py`，烧录窗口隐藏。
-6. 手柄 BACK（+）发 Home 脉冲触发 C 板复位；手柄 START（−）触发全失能并回到 Bootloader。要再次烧录，关闭桥接窗口后重新双击 `start_wireless_flasher.bat`；此时 MCU 已在 Bootloader，程序会自动打开烧录界面，再按第 3、4 步操作。
+6. 手柄减号（BACK）发 Home 脉冲：所有电机先清零，再重启 Application，用于整车软件复位，不进入 Bootloader。手柄加号（START）触发全失能并回到 Bootloader，上位机收到通知后自动退出。要再次烧录，重新双击 `start_wireless_flasher.bat`；此时 MCU 已在 Bootloader，程序会自动打开烧录界面，再按第 3、4 步操作。
 
 ## 异常处理
 
