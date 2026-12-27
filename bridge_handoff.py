@@ -177,24 +177,28 @@ def probe_port_role(port: str, baud: int = BRIDGE_BAUD,
             if _looks_like_application_telemetry(chunk):
                 return "application"
 
-        # A running Application talks on its own. If silent, ask the Bootloader identity.
-        # A non-Bootloader device is treated as Application so the control UI still starts.
-        try:
-            link.write(_hello_packet())
-            link.flush()
-        except (serial.SerialException, serial.SerialTimeoutException, OSError):
-            return "application"
-        deadline = time.monotonic() + max(0.0, reply_timeout)
-        while time.monotonic() < deadline:
-            chunk = link.read(256)
-            if not chunk:
-                continue
-            role = _role_from_packets(parser.feed(chunk))
-            if role:
-                return role
-            if _looks_like_application_telemetry(chunk):
-                return "application"
-        return "application"
+        # Only positive Application telemetry counts as Application. Otherwise ask Bootloader.
+        # CH343 can deliver a stream of idle 0x00 bytes before the first request; flush those
+        # again right before TX, otherwise the valid HelloAck is missed and Bootloader is
+        # wrongly treated as a silent Application.
+        for _attempt in range(3):
+            try:
+                link.reset_input_buffer()
+                link.write(_hello_packet())
+                link.flush()
+            except (serial.SerialException, serial.SerialTimeoutException, OSError):
+                return "unknown"
+            deadline = time.monotonic() + max(0.0, reply_timeout)
+            while time.monotonic() < deadline:
+                chunk = link.read(256)
+                if not chunk:
+                    continue
+                role = _role_from_packets(parser.feed(chunk))
+                if role:
+                    return role
+                if _looks_like_application_telemetry(chunk):
+                    return "application"
+        return "unknown"
     except (serial.SerialException, OSError):
         return "unavailable"
     finally:

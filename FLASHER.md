@@ -13,7 +13,7 @@ python flasher.py
 
 - 收到 Application 的数值遥测：不打开烧录窗口，直接用同一串口启动 `dr16_bridge` 进入控制。
 - 没有遥测且 Bootloader 正确回复 HelloAck：打开烧录窗口并自动连接 Bootloader。
-- 串口能打开但没有收到正确的 Bootloader 身份：按 Application 处理，进入控制；桥接启动失败时才回退到烧录窗口。
+- 串口能打开但既没有 Application 遥测，也没有 Application/Bootloader 的 HelloAck：不自动启动控制，保留烧录窗口供手动处理。
 - 串口打不开或可用端口不唯一：保留烧录窗口供手动选择。
 
 控制程序退出后，融合烧录器进程已经退出，不会重新弹出 Bootloader 页面。MCU 跳回 Bootloader 时会先发 `#BOOTLOADER`，桥接收到后立即关闭曲线窗口并退出；旧固件没有通知时，若收到过遥测后连续 `1.5 s` 无数据，也会自动退出释放串口。
