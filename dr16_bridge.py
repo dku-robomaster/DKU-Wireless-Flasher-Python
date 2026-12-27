@@ -89,6 +89,9 @@ import statistics
 import sys
 import time
 
+# 控制台/曲线窗口不是前台窗口时，SDL 仍要持续更新手柄状态。
+os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+
 import pygame
 import serial
 
@@ -128,6 +131,12 @@ CALIBRATION_INTERVAL = 0.015
 SEND_PERIOD = 0.014        # 14 ms = 71 Hz，与 DR16 接收机帧率对齐
 CW_TRIGGER_LEVEL = 0.55    # LT 行程超过它才算"按下顺时针小陀螺"
 TELEMETRY_STOP_TIMEOUT_S = 1.5  # 收到过遥测后，连续静默超过此值认为应用已退出/进烧录
+SERIAL_REOPEN_DELAY_S = 0.20    # 释放旧句柄后等驱动回收，再重开同一端口
+SERIAL_RETRY_INTERVAL_S = 1.0   # 重开失败后的重试间隔
+TX_BACKLOG_WARN_BYTES = 69      # 大于三帧仍未排空，视为驱动发送队列卡住
+TX_BACKLOG_TIMEOUT_S = 0.35
+JOY_INITIAL_INPUT_TIMEOUT_S = 3.0  # 启动后一直读不到任何手柄活动，先重初始化手柄
+JOY_REINIT_MAX_INTERVAL_S = 30.0
 
 # 画图窗口
 #
@@ -247,6 +256,7 @@ class Telemetry:
         self.application_restarting = False # 固件软件复位前的 #RESET 通知
         self.rx_bytes = 0
         self.rx_lines = 0
+        self.valid_lines = 0
         self.bad_lines = 0
         self.csv_header = None    # 收到 "H," 之后才有
 
@@ -466,6 +476,7 @@ class Telemetry:
             s.append(v)
             if len(s) > self.history:
                 del s[0:len(s) - self.history]
+        self.valid_lines += 1
         self._log(values)
 
 
@@ -544,7 +555,7 @@ class PlotWindow:
 
     # ---------------------------------------------------------------- 绘制
 
-    def draw(self, tel: Telemetry, moved: bool, dt_ms: float) -> None:
+    def draw(self, tel: Telemetry, moved: bool, dt_ms: float, link_status: str = "") -> None:
         # ---- 视图列表与分页 ----
         # 状态每次调用都算，不放在帧率限流后面：限流命中时页码会停在旧值
         self._view = self._select(tel)
@@ -564,10 +575,10 @@ class PlotWindow:
         shown = self._view[self._offset:self._offset + rpp]
 
         view_name = "关键通道" if self._key_only else "全部通道"
-        title = self.font.render(
-            "pad -> USART1 %s | %d ch (显示 %s) | 第 %d/%d 页 | %.0f ms | 滚轮翻页  K=切换视图  PgUp/PgDn  ESC=退出"
-            % ("ON" if moved else "IDLE", n, view_name, self._page + 1, self._pages, dt_ms),
-            True, (200, 210, 220))
+        title_text = (
+            "手柄 %s | %s | %d ch | %.0f ms"
+            % ("ACTIVE" if moved else "IDLE", link_status, n, dt_ms))
+        title = self.font.render(title_text, True, (200, 210, 220))
         self.screen.blit(title, (10, 8))
 
         if n == 0:
@@ -617,8 +628,8 @@ class PlotWindow:
         first = self._offset + 1 if self._view else 0
         last = min(self._offset + rpp, len(self._view))
         foot = self.small.render(
-            "通道 %d~%d / 共 %d   |   %s   |   K 切换关键/全部   滚轮或 PgUp/PgDn 翻页"
-            % (first, last, len(self._view), view_name),
+            "通道 %d~%d / 共 %d   |   %s   |   第 %d/%d 页   |   K 切换关键/全部   滚轮或 PgUp/PgDn 翻页"
+            % (first, last, len(self._view), view_name, self._page + 1, self._pages),
             True, (130, 140, 150))
         self.screen.blit(foot, (10, self.H - PLOT_BOTTOM + 4))
         pygame.display.flip()
@@ -648,6 +659,17 @@ class DR16Bridge:
             sys.exit(1)
         self.joy = pygame.joystick.Joystick(0)
         self.joy.init()
+        self._joy_instance_id = self._joystick_instance_id()
+        try:
+            self._joy_guid = self.joy.get_guid()
+        except Exception:
+            self._joy_guid = None
+        self._joy_has_activity = False
+        self._joy_init_monotonic = time.monotonic()
+        self._joy_retry_interval = JOY_INITIAL_INPUT_TIMEOUT_S
+        self._joy_retry_after = self._joy_init_monotonic + self._joy_retry_interval
+        self._joy_ensure_retry_at = 0.0
+        self._last_raw_input_state = None
         print(f"[+] 手柄已连接: {self.joy.get_name()}  axes={self.joy.get_numaxes()} "
               f"buttons={self.joy.get_numbuttons()} hats={self.joy.get_numhats()}")
 
@@ -662,22 +684,21 @@ class DR16Bridge:
         # 中位不可信是【预期】的，绝不能退出把校准入口挡死。
         self.stick_centers, self.trigger_rest = self._calibrate_neutral(strict=strict)
 
+        self._baud = baud
+        self._tx_frames = 0
+        self._tx_bytes = 0
+        self._tx_short_writes = 0
+        self._tx_backlog_since = None
+        self._serial_reopens = 0
+        self._serial_retry_at = 0.0
+        self._serial_last_error = ""
         self.ser = None
         if not monitor_only:
             try:
-                self.ser = serial.Serial(port=port, baudrate=baud,
-                                         bytesize=serial.EIGHTBITS,
-                                         parity=serial.PARITY_NONE,
-                                         stopbits=serial.STOPBITS_ONE,
-                                         timeout=0, write_timeout=0.2)
-            except serial.SerialException as e:
+                self.ser = self._open_serial()
+            except (serial.SerialException, OSError) as e:
                 print(f"[!] 无法打开串口 {port}: {e}", file=sys.stderr)
                 sys.exit(1)
-            # Windows 下 CH340/CP2102 上电会拉高 DTR/RTS 触发 MCU 复位, 必须关掉
-            self.ser.dtr = False
-            self.ser.rts = False
-            # 丢掉打开瞬间已缓冲的半行旧遥测，避免首行只有尾部几个数。
-            self.ser.reset_input_buffer()
             print(f"[+] 串口已打开: {port} @ {baud} 8N1 (23 字节 DR16 扩展帧 + 回传)")
             print("[+] 接线: USB-UART TX -> PB7(USART1_RX), USB-UART RX -> PA9(USART1_TX), GND-GND")
         else:
@@ -903,6 +924,154 @@ class DR16Bridge:
         # 跟固件 dvc_dr16.cpp 的校验范围一致 —— 把帧头算进去固件一律拒收。
         return b"\xAA\x55" + extended + bytes([crc8_dji(extended)])
 
+    # ------------------------------------------------------------------ 串口恢复
+
+    def _open_serial(self):
+        """打开串口并把 USB-UART 两端都清到干净状态。"""
+        link = serial.Serial(port=self.port, baudrate=self._baud,
+                             bytesize=serial.EIGHTBITS,
+                             parity=serial.PARITY_NONE,
+                             stopbits=serial.STOPBITS_ONE,
+                             timeout=0, write_timeout=0.2)
+        try:
+            # 打开后立刻释放 DTR/RTS，避免适配器复位目标或停在错误方向。
+            link.dtr = False
+            link.rts = False
+            link.reset_input_buffer()
+            link.reset_output_buffer()
+        except Exception:
+            try:
+                link.close()
+            except Exception:
+                pass
+            raise
+        return link
+
+    def _close_serial(self) -> None:
+        link = self.ser
+        self.ser = None
+        self._tx_backlog_since = None
+        if link is not None:
+            try:
+                link.close()
+            except Exception:
+                pass
+
+    def _write_frame(self, frame: bytes, now: float) -> None:
+        """写一帧并确认完整写出且发送队列没有长期堵住。"""
+        link = self.ser
+        if link is None:
+            raise serial.SerialException("串口未打开")
+        try:
+            backlog = link.out_waiting
+        except (serial.SerialException, OSError, AttributeError):
+            backlog = 0
+        if backlog > TX_BACKLOG_WARN_BYTES:
+            if self._tx_backlog_since is None:
+                self._tx_backlog_since = now
+            elif now - self._tx_backlog_since >= TX_BACKLOG_TIMEOUT_S:
+                self._tx_backlog_since = None
+                raise serial.SerialException(
+                    "发送队列卡住: out_waiting=%d B 持续 %.2f s"
+                    % (backlog, TX_BACKLOG_TIMEOUT_S))
+        else:
+            self._tx_backlog_since = None
+        written = link.write(frame)
+        if written != len(frame):
+            self._tx_short_writes += 1
+            raise serial.SerialException(
+                "串口只写入 %s/%d 字节" % (written, len(frame)))
+        self._tx_frames += 1
+        self._tx_bytes += written
+
+    def _try_reopen_serial(self) -> bool:
+        self._close_serial()
+        time.sleep(SERIAL_REOPEN_DELAY_S)
+        try:
+            self.ser = self._open_serial()
+        except (serial.SerialException, OSError) as e:
+            self._serial_last_error = str(e)
+            self._serial_retry_at = time.monotonic() + SERIAL_RETRY_INTERVAL_S
+            print(f"[!] 串口重开失败 {self.port}: {e}；稍后自动重试",
+                  file=sys.stderr, flush=True)
+            return False
+        self._rx_buf.clear()
+        self._tx_backlog_since = None
+        self._serial_last_error = ""
+        self._serial_reopens += 1
+        print(f"[串口] 已重新打开 {self.port}（第 {self._serial_reopens} 次自动恢复）",
+              flush=True)
+        return True
+
+    def _recover_serial(self, reason: str) -> None:
+        print(f"[!] 串口异常: {reason}；自动关闭并重开串口", flush=True)
+        self._serial_last_error = reason
+        self._tx_backlog_since = None
+        self._try_reopen_serial()
+
+    # ------------------------------------------------------------------ 手柄恢复
+
+    def _joystick_instance_id(self):
+        try:
+            return self.joy.get_instance_id()
+        except Exception:
+            return None
+
+    def _reinitialize_joystick(self, reason: str) -> bool:
+        print(f"[手柄] {reason}，正在重新初始化…", flush=True)
+        try:
+            pygame.joystick.quit()
+            pygame.joystick.init()
+            if pygame.joystick.get_count() == 0:
+                print("[!] 重新初始化后仍未检测到手柄", file=sys.stderr, flush=True)
+                return False
+            joy = pygame.joystick.Joystick(0)
+            joy.init()
+            self.joy = joy
+            self._joy_instance_id = self._joystick_instance_id()
+            try:
+                new_guid = self.joy.get_guid()
+            except Exception:
+                new_guid = None
+            same_device = (
+                new_guid is not None and new_guid == getattr(self, "_joy_guid", None)
+                and len(self.stick_centers) == self.joy.get_numaxes())
+            self._joy_guid = new_guid
+            if same_device:
+                print("[手柄] 同一设备，沿用原摇杆中位校准", flush=True)
+            else:
+                self.stick_centers, self.trigger_rest = self._calibrate_neutral(strict=False)
+            self._all_zero_since = None
+            self._zero_warned = False
+            self._last_raw_input_state = None
+            self._joy_has_activity = False
+            self._joy_init_monotonic = time.monotonic()
+            self._joy_retry_interval = JOY_INITIAL_INPUT_TIMEOUT_S
+            self._joy_retry_after = self._joy_init_monotonic + self._joy_retry_interval
+            print(f"[+] 手柄已重新连接: {self.joy.get_name()}", flush=True)
+            return True
+        except Exception as e:
+            print(f"[!] 手柄重新初始化失败: {e}", file=sys.stderr, flush=True)
+            return False
+
+    def _check_joystick_stale(self, now: float) -> None:
+        """启动后一直读不到任何输入时，重开 SDL 手柄对象。
+
+        手柄休眠、后台事件没被处理或 SDL 对象失效时，get_init() 仍可能为 True，
+        但所有轴永远读成 0。只靠 get_init() 不会重连，于是桥接一直发中位帧。
+        在检测到第一笔真实输入之前按退避间隔重开；一旦输入正常就不再打扰。
+        """
+        if self.monitor_only or self._joy_has_activity or now < self._joy_retry_after:
+            return
+        ok = self._reinitialize_joystick("启动后 %.1f 秒未读到手柄输入" %
+                                          (now - self._joy_init_monotonic))
+        self._joy_retry_interval = min(JOY_REINIT_MAX_INTERVAL_S,
+                                       max(JOY_INITIAL_INPUT_TIMEOUT_S,
+                                           self._joy_retry_interval * 2.0))
+        self._joy_retry_after = time.monotonic() + self._joy_retry_interval
+        if not ok:
+            self._joy_retry_after = time.monotonic() + SERIAL_RETRY_INTERVAL_S
+
     # ------------------------------------------------------------------ 输入自检
 
     def _ensure_joystick(self) -> bool:
@@ -914,23 +1083,20 @@ class DR16Bridge:
         让固件那边走【遥控器掉线 -> 全部输出归零】的安全分支。
         """
         try:
-            if self.joy.get_init():
-                return True
+            if not pygame.joystick.get_init():
+                pygame.joystick.init()
+            if pygame.joystick.get_count() > 0 and self.joy.get_init():
+                if self._joystick_instance_id() == self._joy_instance_id:
+                    return True
         except Exception:
             pass
-        print("[!] 手柄已断开，正在尝试重新连接…", file=sys.stderr)
-        try:
-            pygame.joystick.quit()
-            pygame.joystick.init()
-            if pygame.joystick.get_count() > 0:
-                self.joy = pygame.joystick.Joystick(0)
-                self.joy.init()
-                print("[+] 手柄已重新连接: %s" % self.joy.get_name())
-                self._all_zero_since = None
-                return True
-        except Exception as e:
-            print("[!] 手柄重连失败: %s" % e, file=sys.stderr)
-        return False
+        now = time.monotonic()
+        if now < self._joy_ensure_retry_at:
+            return False
+        ok = self._reinitialize_joystick("手柄掉线或设备实例变化")
+        if not ok:
+            self._joy_ensure_retry_at = time.monotonic() + SERIAL_RETRY_INTERVAL_S
+        return ok
 
     def _input_selftest(self, now: float) -> None:
         """输入自检 + 全零看门狗。
@@ -1109,6 +1275,15 @@ class DR16Bridge:
         frame = b"\xAA\x55" + extended + bytes([crc])
         assert len(frame) == 23, f"frame len {len(frame)} != 23"
 
+        if (lx != 0.0 or ly != 0.0 or rx != 0.0 or ry != 0.0 or
+                keys or cw or ccw or rb or rt or home):
+            self._joy_has_activity = True
+        raw_state = (ch0, ch1, ch2, ch3, cw, ccw, keys, home, rb, rt)
+        if raw_state != self._last_raw_input_state:
+            if self._last_raw_input_state is not None:
+                self._last_pad_ms = time.perf_counter()
+            self._last_raw_input_state = raw_state
+
         self.last_frame_desc = (
             f"ch0={ch0:4d} ch1={ch1:4d} ch2={ch2:4d} ch3={ch3:4d} "
             f"S1={s1} S2={s2} keys=0x{keys:04X} home={home} "
@@ -1125,14 +1300,11 @@ class DR16Bridge:
         """
         if self.ser is None:
             return
-        try:
-            waiting = self.ser.in_waiting
-            if waiting:
-                data = self.ser.read(waiting)
-                self.tel.rx_bytes += len(data)
-                self._rx_buf += data
-        except serial.SerialException:
-            return
+        waiting = self.ser.in_waiting
+        if waiting:
+            data = self.ser.read(waiting)
+            self.tel.rx_bytes += len(data)
+            self._rx_buf += data
 
         while True:
             idx = self._rx_buf.find(b"\n")
@@ -1145,7 +1317,7 @@ class DR16Bridge:
                 if self._forward is not None:
                     try:
                         self._forward.write(line + b"\r\n")
-                    except serial.SerialException:
+                    except (serial.SerialException, OSError):
                         pass
 
         # 半行太长说明对不上（不是我们的格式），丢掉免得无限涨
@@ -1161,35 +1333,78 @@ class DR16Bridge:
             return
 
         try:
-            print("[*] 开始推流 (Ctrl+C 退出)")
+            print("[*] 等待 Application 有效遥测后再开始发送手柄帧 (Ctrl+C 退出)",
+                  flush=True)
             next_tick = time.perf_counter()
             next_print = next_tick
             last_loop = next_tick
             last_stats = next_tick
             last_rx_lines = self.tel.rx_lines
             last_rx_at = time.monotonic()
+            control_started = False
+            control_valid_baseline = self.tel.valid_lines
             while True:
                 now = time.perf_counter()
                 dt_ms = (now - last_loop) * 1000.0
                 last_loop = now
 
+                self._check_joystick_stale(time.monotonic())
                 frame = self._build_frame()
-                try:
-                    if self.print_data and now >= next_print:
-                        print(f"[TX] {self.last_frame_desc}"
-                              + (f"  <== {self.tel.last_raw}" if self.tel.last_raw else ""),
-                              flush=True)
-                        next_print = time.perf_counter() + self.print_period
-                    self.ser.write(frame)
-                    self._last_pad_ms = now
-                except serial.SerialException as e:
-                    print(f"[!] 串口写入失败: {e}", file=sys.stderr)
-                    break
 
-                self._poll_telemetry()
-                if self.tel.rx_lines != last_rx_lines:
+                ser_ok = self.ser is not None
+                if not ser_ok:
+                    last_rx_at = time.monotonic()
+                    if time.monotonic() >= self._serial_retry_at:
+                        if self._try_reopen_serial():
+                            ser_ok = True
+                            control_started = False
+                            control_valid_baseline = self.tel.valid_lines
+                            last_rx_lines = self.tel.rx_lines
+                            last_rx_at = time.monotonic()
+
+                if ser_ok:
+                    try:
+                        self._poll_telemetry()
+                    except (serial.SerialException, OSError) as e:
+                        print(f"[!] 串口读取失败: {e}", file=sys.stderr, flush=True)
+                        self._recover_serial(f"读取失败: {e}")
+                        ser_ok = False
+                        control_started = False
+                        control_valid_baseline = self.tel.valid_lines
+                        last_rx_lines = self.tel.rx_lines
+                        last_rx_at = time.monotonic()
+
+                if ser_ok and self.tel.rx_lines != last_rx_lines:
                     last_rx_lines = self.tel.rx_lines
                     last_rx_at = time.monotonic()
+
+                # 刚进入 Application 时，USB-UART / 无线桥可能已经打开，但板端
+                # 还没初始化好 USART1 或还没稳定送出遥测。先只读等第一条
+                # 合法的 10 通道数值行，再开始写控制帧；否则启动阶段的帧会
+                # 全部丢在板端启动过程里，表现为“收得到遥测但手柄控制不了”。
+                if ser_ok and not control_started:
+                    if self.tel.valid_lines > control_valid_baseline:
+                        control_started = True
+                        last_rx_at = time.monotonic()
+                        print("[*] 已收到有效 Application 遥测，开始发送手柄帧。",
+                              flush=True)
+
+                if ser_ok and control_started:
+                    try:
+                        if self.print_data and now >= next_print:
+                            print(f"[TX] {self.last_frame_desc}"
+                                  + (f"  <== {self.tel.last_raw}" if self.tel.last_raw else ""),
+                                  flush=True)
+                            next_print = time.perf_counter() + self.print_period
+                        self._write_frame(frame, now)
+                    except (serial.SerialException, OSError) as e:
+                        print(f"[!] 串口写入失败: {e}", file=sys.stderr, flush=True)
+                        self._recover_serial(f"写入失败: {e}")
+                        ser_ok = False
+                        control_started = False
+                        control_valid_baseline = self.tel.valid_lines
+                        last_rx_lines = self.tel.rx_lines
+                        last_rx_at = time.monotonic()
 
                 if self.tel.bootloader_requested:
                     print("[*] 收到 #BOOTLOADER：应用已切回 Bootloader，自动退出上位机。")
@@ -1197,7 +1412,8 @@ class DR16Bridge:
 
                 # 兼容尚未发送通知的旧固件：短暂复位通常 <0.5 s；持续静默说明已进
                 # Bootloader 或应用已停，控制程序退出并释放串口，不留下空画图窗口。
-                if (last_rx_lines > 0) and (time.monotonic() - last_rx_at >= TELEMETRY_STOP_TIMEOUT_S):
+                if (ser_ok and control_started and last_rx_lines > 0 and
+                        time.monotonic() - last_rx_at >= TELEMETRY_STOP_TIMEOUT_S):
                     print("[*] Application 遥测已停止，设备不在控制程序内，自动退出上位机。")
                     break
 
@@ -1209,14 +1425,37 @@ class DR16Bridge:
                         print("[*] 窗口关闭，退出")
                         break
                     pad_moved = (now - self._last_pad_ms) < 0.5
-                    self.plot.draw(self.tel, pad_moved, dt_ms)
+                    backlog = -1
+                    if self.ser is not None:
+                        try:
+                            backlog = self.ser.out_waiting
+                        except (serial.SerialException, OSError, AttributeError):
+                            pass
+                    link_status = (
+                        ("等待遥测" if not control_started else "控制中")
+                        + f" | RX {self.tel.rx_lines} 坏 {self.tel.bad_lines}"
+                        + f" | TX {self._tx_frames} 重开 {self._serial_reopens}"
+                        + f" | 积压 {backlog}B")
+                    if not ser_ok:
+                        link_status = "串口恢复中 | " + link_status
+                    self.plot.draw(self.tel, pad_moved, dt_ms, link_status)
 
                 # 每 5 秒打一行接收统计：
                 #   "日志是空的"时，这一行能直接区分
                 #   "固件没发"和"发了但没存下来"。
                 if now - last_stats >= 5.0:
                     last_stats = now
-                    print(self.tel.stats_line(), flush=True)
+                    backlog = -1
+                    if self.ser is not None:
+                        try:
+                            backlog = self.ser.out_waiting
+                        except (serial.SerialException, OSError, AttributeError):
+                            pass
+                    state = "控制中" if control_started else "等待遥测"
+                    print(self.tel.stats_line()
+                          + f" | {state} | TX {self._tx_frames} 帧 / 短写 {self._tx_short_writes}"
+                          + f" / 重开 {self._serial_reopens} / 积压 {backlog} B",
+                          flush=True)
 
                 next_tick += SEND_PERIOD
                 sleep_for = next_tick - time.perf_counter()
@@ -1266,11 +1505,7 @@ class DR16Bridge:
             self.joy.quit()
         except Exception:
             pass
-        if self.ser is not None:
-            try:
-                self.ser.close()
-            except Exception:
-                pass
+        self._close_serial()
         if self._forward is not None:
             try:
                 self._forward.close()
