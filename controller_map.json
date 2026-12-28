@@ -1,22 +1,48 @@
 {
-  "axes": {
-    "lx": 0,
-    "ly": 1,
-    "rx": 3,
-    "ry": 4,
-    "lt": null,
-    "rt": null
-  },
-  "buttons": {
-    "a": 0,
-    "b": 1,
-    "y": 4,
-    "lb": 6,
-    "rb": 7,
-    "back": 10,
-    "start": 11,
-    "guide": 10,
-    "lt_btn": 8,
-    "rt_btn": 9
+  "devices": {
+    "030003f05e0400008e02000000007200": {
+      "axes": {
+        "lx": 0,
+        "ly": 1,
+        "rx": 2,
+        "ry": 3,
+        "lt": 4,
+        "rt": 5
+      },
+      "buttons": {
+        "a": 0,
+        "b": 1,
+        "y": 3,
+        "lb": 4,
+        "rb": 5,
+        "back": 6,
+        "start": 7,
+        "guide": 8,
+        "lt_btn": null,
+        "rt_btn": null
+      }
+    },
+    "0300a5d0790000001c18000000000000": {
+      "axes": {
+        "lx": 0,
+        "ly": 1,
+        "rx": 3,
+        "ry": 4,
+        "lt": null,
+        "rt": null
+      },
+      "buttons": {
+        "a": 0,
+        "b": 1,
+        "y": 4,
+        "lb": 6,
+        "rb": 7,
+        "back": 10,
+        "start": 11,
+        "guide": 10,
+        "lt_btn": 8,
+        "rt_btn": 9
+      }
+    }
   }
 }

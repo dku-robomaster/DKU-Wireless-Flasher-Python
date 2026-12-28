@@ -114,17 +114,20 @@ ROCKER_RANGE = 660
 
 # Xbox(XInput) 按钮编号，pygame/SDL 在 Windows 上是这一套
 
-# 默认映射（标准 XInput）。对不上就 python dr16_bridge.py --calibrate，
+# 默认映射（Windows SDL2 下 Xbox 360 手柄的标准编号：
+# 0=LX 1=LY 2=RX 3=RY 4=LT 5=RT）。对不上就 python dr16_bridge.py --calibrate，
 # 会把真实编号写进 controller_map.json，下次启动自动读取覆盖。
 # 扳机允许是【模拟轴】或【数字按键】两种，映射里这样表达：
 #   axes 里给轴号            -> 用行程（trigger_level）算 0~1
 #   axes 里给 None + buttons 里给 lt_btn/rt_btn -> 按下就是 1.0
 #
 # LT/RT 是数字键的手柄：轴 4/5 恒为 +1.000 不动，单按 RT 只报 button 9。
-DEFAULT_AXES = {"lx": 0, "ly": 1, "rx": 3, "ry": 4, "lt": None, "rt": None}
+DEFAULT_AXES = {"lx": 0, "ly": 1, "rx": 2, "ry": 3, "lt": 4, "rt": 5}
 DEFAULT_BUTTONS = {"a": 0, "b": 1, "y": 3, "lb": 4, "rb": 5,
-                   "back": 6, "start": 7,
+                   "back": 6, "start": 7, "guide": 8,
                    "lt_btn": None, "rt_btn": None}
+# 旧版 controller_map.json 扁平格式所属的手柄 GUID（数字扳机旧手柄）。
+LEGACY_GAMEPAD_GUID = "0300a5d0790000001c18000000000000"
 
 STICK_DEADZONE = 0.08
 CALIBRATION_SAMPLES = 35
@@ -659,10 +662,10 @@ class DR16Bridge:
         self.print_period = max(0.014, print_period)
         self.monitor_only = monitor_only
 
-        # 手柄映射：默认用标准 XInput 编号，有 controller_map.json 就用它覆盖
+        # 手柄映射：默认用标准 Xbox 360/XInput 编号；创建手柄、拿到 GUID 后
+        # 再从 controller_map.json 里选择与该 GUID 对应的映射。
         self.ax = dict(DEFAULT_AXES)
         self.btn = dict(DEFAULT_BUTTONS)
-        self._load_map()
 
         pygame.init()
         pygame.joystick.init()
@@ -676,6 +679,7 @@ class DR16Bridge:
             self._joy_guid = self.joy.get_guid()
         except Exception:
             self._joy_guid = None
+        self._load_map()
         self._joy_has_activity = False
         self._joy_init_monotonic = time.monotonic()
         self._joy_retry_interval = JOY_INITIAL_INPUT_TIMEOUT_S
@@ -869,22 +873,55 @@ class DR16Bridge:
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            for k, v in (data.get("axes") or {}).items():
+            if not isinstance(data, dict):
+                raise ValueError("顶层不是对象")
+            guid = getattr(self, "_joy_guid", None)
+            if isinstance(data.get("devices"), dict):
+                entry = data["devices"].get(guid) if guid else None
+                if not isinstance(entry, dict):
+                    print("[映射] 当前手柄 GUID %s 没有保存的映射，使用默认 Xbox 360 映射"
+                          % (guid or "未知"))
+                    return
+            elif guid == LEGACY_GAMEPAD_GUID:
+                # 兼容旧版扁平格式，但只认它原来所属的那只旧手柄。
+                entry = data
+            else:
+                print("[映射] %s 是旧版单设备映射，不适用于当前手柄 GUID %s；"
+                      "使用默认 Xbox 360 映射" % (os.path.basename(path), guid or "未知"))
+                return
+            for k, v in (entry.get("axes") or {}).items():
                 if k in self.ax:
                     self.ax[k] = None if v is None else int(v)
-            for k, v in (data.get("buttons") or {}).items():
+            for k, v in (entry.get("buttons") or {}).items():
                 if k in self.btn:
                     self.btn[k] = None if v is None else int(v)
-            print("[映射] 已从 %s 载入: axes=%s buttons=%s" % (path, self.ax, self.btn))
+            print("[映射] 已从 %s 载入当前手柄(GUID %s): axes=%s buttons=%s"
+                  % (path, guid, self.ax, self.btn))
         except Exception as e:
             print("[映射] 读 %s 失败（用默认值）: %s" % (path, e))
 
     def _save_map(self) -> None:
         path = self._map_path()
+        data = {"devices": {}}
+        try:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    old = json.load(f)
+                if isinstance(old, dict) and isinstance(old.get("devices"), dict):
+                    data = old
+                elif isinstance(old, dict) and (old.get("axes") or old.get("buttons")):
+                    # 旧扁平格式归档到旧设备 GUID，不能当成当前设备的映射。
+                    data["devices"][LEGACY_GAMEPAD_GUID] = {
+                        "axes": old.get("axes") or {},
+                        "buttons": old.get("buttons") or {},
+                    }
+        except Exception:
+            pass
+        guid = getattr(self, "_joy_guid", None) or "default"
+        data["devices"][guid] = {"axes": dict(self.ax), "buttons": dict(self.btn)}
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"axes": self.ax, "buttons": self.btn}, f,
-                      ensure_ascii=False, indent=2)
-        print("[映射] 已写入 %s" % path)
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        print("[映射] 已写入 %s（设备 GUID %s）" % (path, guid))
 
     def _stick(self, key: str) -> float:
         ai = self._axis_of(key)
@@ -1052,6 +1089,10 @@ class DR16Bridge:
             if same_device:
                 print("[手柄] 同一设备，沿用原摇杆中位校准", flush=True)
             else:
+                # 换了设备：重新按新 GUID 选映射，不能沿用上一只的编号。
+                self.ax = dict(DEFAULT_AXES)
+                self.btn = dict(DEFAULT_BUTTONS)
+                self._load_map()
                 self.stick_centers, self.trigger_rest = self._calibrate_neutral(strict=False)
             self._all_zero_since = None
             self._zero_warned = False
