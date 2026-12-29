@@ -71,7 +71,7 @@
     左摇杆        底盘前后 / 左右平动
     右摇杆        云台 Yaw / Pitch
     A            yaw 速控 / 位控切换（按下沿）
-    X            未使用；云台反向补偿已改为固件默认常开
+    X            视觉模式循环（默认 AUTO 2 → 1 仅检测+瞄准辅助 → 0 关闭 → 2）
     Y            未使用
     B            pitch 回水平 + 底盘转去对准枪口（按下沿）
     START（加号）按下后全失能并跳回 Bootloader；收到 #BOOTLOADER 后本程序自动退出
@@ -123,7 +123,7 @@ ROCKER_RANGE = 660
 #
 # LT/RT 是数字键的手柄：轴 4/5 恒为 +1.000 不动，单按 RT 只报 button 9。
 DEFAULT_AXES = {"lx": 0, "ly": 1, "rx": 2, "ry": 3, "lt": 4, "rt": 5}
-DEFAULT_BUTTONS = {"a": 0, "b": 1, "y": 3, "lb": 4, "rb": 5,
+DEFAULT_BUTTONS = {"a": 0, "b": 1, "x": 2, "y": 3, "lb": 4, "rb": 5,
                    "back": 6, "start": 7, "guide": 8,
                    "lt_btn": None, "rt_btn": None}
 # 旧版 controller_map.json 扁平格式所属的手柄 GUID（数字扳机旧手柄）。
@@ -841,7 +841,7 @@ class DR16Bridge:
                 print("    (--calibrate 模式：继续)", file=sys.stderr)
 
         n_btn = self.joy.get_numbuttons()
-        for key, name in (('a', 'A'), ('y', 'Y'), ('lb', 'LB'), ('rb', 'RB'),
+        for key, name in (('a', 'A'), ('x', 'X'), ('y', 'Y'), ('lb', 'LB'), ('rb', 'RB'),
                           ('lt_btn', 'LT'), ('rt_btn', 'RT')):
             btn = self.btn.get(key)
             if isinstance(btn, int) and 0 <= btn < n_btn and self.joy.get_button(btn):
@@ -1243,7 +1243,8 @@ class DR16Bridge:
         s1 = 2
         s2 = 2
 
-        # 键盘位：摇杆方向当 W/S/A/D；Y 键占 bit4（拨盘电流探针专用）
+        # 键盘位：摇杆方向当 W/S/A/D；Y 键占 bit4（拨盘电流探针专用）；
+        # X 键占 bit12（DR16_KEY_X，视觉模式循环）
         keys = 0
         if ly < -0.5:
             keys |= 1 << 0   # W
@@ -1257,6 +1258,8 @@ class DR16Bridge:
             keys |= 1 << 4   # 底盘跟随 toggle（固件 ita_robot.cpp 的 Status_Control）
         if self._button_pressed('a'):
             keys |= 1 << 11  # yaw 速控/位控 toggle（借 DR16_KEY_Z 的位，A 不在协议键表里）
+        if self._button_pressed('x'):
+            keys |= 1 << 12  # X → DR16_KEY_X：视觉模式循环（按住恒 1，固件取按下沿）
         if self._button_pressed('b'):
             keys |= 1 << 15  # pitch 回水平 + yaw 回车头（DR16_KEY_B）
         if self._button_pressed('start'):
@@ -1539,7 +1542,7 @@ class DR16Bridge:
                         + f" LT={self._trigger('lt'):.2f}"
                         + f" RT={self._trigger('rt'):.2f}"
                         + f" | 按下的按钮编号 = {pressed}"
-                        + f" | 映射: a={self.btn['a']} b={self.btn['b']}"
+                        + f" | 映射: a={self.btn['a']} b={self.btn['b']} x={self.btn['x']}"
                         + f" y={self.btn['y']} lb={self.btn['lb']} rb={self.btn['rb']}",
                         flush=True)
                 time.sleep(0.02)
@@ -1636,7 +1639,7 @@ def run_calibration(bridge) -> None:
             pygame.event.pump()
             time.sleep(0.01)
         time.sleep(0.2)
-    button_steps = [("a", "A"), ("b", "B"), ("y", "Y"),
+    button_steps = [("a", "A"), ("b", "B"), ("x", "X"), ("y", "Y"),
                     ("lb", "LB"), ("rb", "RB"), ("back", "BACK"), ("start", "START")]
     for key, name in button_steps:
         print("-> 按一下【%s】" % name)
