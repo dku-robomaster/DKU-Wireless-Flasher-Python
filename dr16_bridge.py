@@ -34,7 +34,7 @@
     末两字节 RB(0/1) 和 RT(0~255)
 
     键盘位图（dvc_dr16.h 的 DR16_KEY_*）:
-      bit0 W   bit1 S   bit2 A   bit3 D   bit4 SHIFT=Y
+      bit0 W   bit1 S   bit2 A   bit3 D   bit4 SHIFT=Y（我方红蓝阵营切换）
       bit11 Z=A键   bit12 X   bit13 C   bit15 B
     bit5(CTRL)～bit7 保留恒 0：手柄没有 Ctrl 键，固件也不读取 bit5。
 
@@ -72,7 +72,7 @@
     右摇杆        云台 Yaw / Pitch
     A            yaw 速控 / 位控切换（按下沿）
     X            视觉模式循环（默认 AUTO 2 → 1 仅检测+瞄准辅助 → 0 关闭 → 2）
-    Y            未使用
+    Y            我方红蓝阵营切换（bit4 / DR16_KEY_SHIFT，按住=1，固件取按下沿；上电默认红方）
     B            pitch 回水平 + 底盘转去对准枪口（按下沿）
     START（加号）按下后全失能并跳回 Bootloader；收到 #BOOTLOADER 后本程序自动退出
     RB           摩擦轮开关 toggle（短按开、再短按关）
@@ -953,7 +953,7 @@ class DR16Bridge:
         这是【合法帧】—— CRC 覆盖范围与固件 dvc_dr16.cpp 一致，
         所以固件看到的是"遥控器在线，但没人操作"：摇杆全回中、
         按键全松、RB=0，行为跟操作者松手一样（固件里锁存的状态，
-        比如底盘跟随，照旧保持）。
+        比如我方阵营状态，照旧保持）。
 
         跟"上位机整个停掉"不同：那样固件 400 ms 后判掉线，
         底盘直接失能、云台走掉线分支。
@@ -1214,7 +1214,8 @@ class DR16Bridge:
 
         print("[IN] axes=" + ",".join("%+.2f" % a for a in axes)
               + "  buttons=" + (",".join(str(b) for b in pressed) if pressed else "-")
-              + "  映射=" + str(self.ax))
+              + "  映射=" + str(self.ax)
+              + "  y映射=" + str(self.btn.get('y')))
 
     # ------------------------------------------------------------------ 帧
 
@@ -1243,7 +1244,8 @@ class DR16Bridge:
         s1 = 2
         s2 = 2
 
-        # 键盘位：摇杆方向当 W/S/A/D；Y 键占 bit4（拨盘电流探针专用）；
+        # 键盘位：摇杆方向当 W/S/A/D；Y 键占 bit4（DR16_KEY_SHIFT，我方红蓝阵营切换，
+        # 按住=1，固件取按下沿）；
         # X 键占 bit12（DR16_KEY_X，视觉模式循环）
         keys = 0
         if ly < -0.5:
@@ -1255,7 +1257,7 @@ class DR16Bridge:
         if lx > 0.5:
             keys |= 1 << 3   # D
         if self._button_pressed('y'):
-            keys |= 1 << 4   # 底盘跟随 toggle（固件 ita_robot.cpp 的 Status_Control）
+            keys |= 1 << 4   # Y → DR16_KEY_SHIFT：我方红蓝阵营切换（按住=1，固件取按下沿）
         if self._button_pressed('a'):
             keys |= 1 << 11  # yaw 速控/位控 toggle（借 DR16_KEY_Z 的位，A 不在协议键表里）
         if self._button_pressed('x'):
@@ -1639,7 +1641,7 @@ def run_calibration(bridge) -> None:
             pygame.event.pump()
             time.sleep(0.01)
         time.sleep(0.2)
-    button_steps = [("a", "A"), ("b", "B"), ("x", "X"), ("y", "Y"),
+    button_steps = [("a", "A"), ("b", "B"), ("x", "X"), ("y", "Y（我方红蓝阵营切换）"),
                     ("lb", "LB"), ("rb", "RB"), ("back", "BACK"), ("start", "START")]
     for key, name in button_steps:
         print("-> 按一下【%s】" % name)
